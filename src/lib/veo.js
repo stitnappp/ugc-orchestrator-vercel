@@ -4,8 +4,11 @@
  * Submit: POST /models/{model}:predictLongRunning
  * Poll:   GET  /{operation_name}
  *
- * We send:
- *   instances: [{ prompt, image: { imageBytes, mimeType } }]
+ * IMPORTANT NOTE (Jan 2026 patch):
+ * Many Veo endpoints are TEXT->VIDEO only and reject `imageBytes`.
+ * To support "image as reference", we do:
+ *   1) Gemini Vision (multimodal) -> produce a textual description of the image
+ *   2) Veo (text-only) -> generate video from the combined prompt
  *
  * Multi-API-key support (auto-fallback):
  * - If per-customer apiKey is provided (from DB provider_key), it is tried first.
@@ -17,6 +20,10 @@
  */
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
+
+// Default model for the "describe image" step.
+// You can override via Vercel env: GEMINI_VISION_MODEL
+const DEFAULT_VISION_MODEL = "gemini-1.5-flash";
 
 function getApiKeys(perCustomerKey) {
   if (perCustomerKey) return [perCustomerKey];
@@ -54,14 +61,60 @@ async function withFallback(fn, keys) {
 }
 
 function buildInstances({ prompt, imageBase64, imageMime }) {
-  const inst = { prompt };
-  if (imageBase64) {
-    inst.image = {
-      imageBytes: imageBase64,
-      mimeType: imageMime || "image/jpeg",
-    };
+  // Veo here is used as TEXT->VIDEO only.
+  // We intentionally do NOT include imageBytes to avoid INVALID_ARGUMENT.
+  return [{ prompt }];
+}
+
+async function geminiDescribeImage({ key, imageBase64, imageMime, userPrompt }) {
+  const visionModel = (process.env.GEMINI_VISION_MODEL || DEFAULT_VISION_MODEL).trim();
+  const mime = imageMime || "image/jpeg";
+
+  // Keep it short & product-focused, so it works well for UGC prompts.
+  const instruction =
+    "You are a product visual analyst. Describe the product in the image for a UGC video script. " +
+    "Return a concise description covering: product type, colors/materials, notable details/branding, " +
+    "and what an unboxing might show. Avoid guessing model names if unclear.\n\n" +
+    "If the user provided a prompt, use it as context:\n" +
+    (userPrompt ? `USER_PROMPT: ${userPrompt}\n` : "USER_PROMPT: (none)\n");
+
+  const resp = await fetch(`${BASE}/models/${encodeURIComponent(visionModel)}:generateContent`, {
+    method: "POST",
+    headers: {
+      "x-goog-api-key": key,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: instruction },
+            { inline_data: { mime_type: mime, data: imageBase64 } },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.2,
+        maxOutputTokens: 256,
+      },
+    }),
+  });
+
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`Gemini vision failed: ${resp.status} ${text}`);
   }
-  return [inst];
+
+  const data = await resp.json();
+  const out =
+    data?.candidates?.[0]?.content?.parts?.map((p) => p?.text).filter(Boolean).join("\n") ||
+    data?.candidates?.[0]?.output ||
+    "";
+
+  const cleaned = String(out).trim();
+  if (!cleaned) throw new Error("Gemini vision returned empty description");
+  return cleaned;
 }
 
 export async function veoSubmit({ prompt, imageBase64, imageMime, apiKey, model }) {
@@ -69,6 +122,27 @@ export async function veoSubmit({ prompt, imageBase64, imageMime, apiKey, model 
   const m = model || process.env.VEO_MODEL || "veo-3.1-generate-preview";
 
   return withFallback(async (key) => {
+    let finalPrompt = String(prompt || "").trim();
+
+    // If user supplied an image, use Gemini Vision to convert it into a reference description,
+    // then generate video from text only.
+    if (imageBase64) {
+      const desc = await geminiDescribeImage({
+        key,
+        imageBase64,
+        imageMime,
+        userPrompt: finalPrompt,
+      });
+
+      finalPrompt = [
+        finalPrompt || "Create a realistic UGC unboxing video for the product described below.",
+        "\n---\nPRODUCT_REFERENCE_DESCRIPTION:\n" + desc,
+        "\n---\nVIDEO_REQUIREMENTS:\n" +
+          "Handheld smartphone footage, natural micro-shakes, soft daylight, realistic textures, " +
+          "clear focus transitions, no text overlays or watermarks unless asked.",
+      ].join("\n");
+    }
+
     const resp = await fetch(`${BASE}/models/${encodeURIComponent(m)}:predictLongRunning`, {
       method: "POST",
       headers: {
@@ -76,7 +150,7 @@ export async function veoSubmit({ prompt, imageBase64, imageMime, apiKey, model 
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        instances: buildInstances({ prompt, imageBase64, imageMime }),
+        instances: buildInstances({ prompt: finalPrompt }),
       }),
     });
 
